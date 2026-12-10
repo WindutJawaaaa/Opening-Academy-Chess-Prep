@@ -46,3 +46,27 @@ out for up to 60 s. `armBotWatchdog()` sets ONE timer per search (45 s). On time
 `bot.thinking`, aborts the stuck worker (`StockfishWasm.abortSearch()`), keeps the mode as "bot",
 hands the stuck turn to the human and shows a toast. A late answer is ignored by the generation
 check. The timer is cleared when the search ends and by `invalidateBotTurn()`.
+
+## Follow-up: uneven board squares and bot draws
+
+### Board squares of different size / last rank cut off (pop-up)
+- Cause: `.board-grid` used `repeat(8, 1fr)`. `1fr` means `minmax(auto, 1fr)`, so a row could never be smaller than its
+  content. In a small pop-up the rows holding pieces stayed tall while the empty rows were squeezed to ~0-20px (or the
+  grid grew past the board and the bottom rank was clipped by the board frame).
+- Fix: `repeat(8, minmax(0, 1fr))` for columns and rows, plus `min-width/min-height: 0` on `.sq`.
+- Regression: `test:responsive` now checks in every viewport and resize step that all 64 squares exist, are equal and exactly
+  1/8 of the board, and that the last rank/file is inside the board (3,689 checks; 108 fail on the previous build).
+
+### Bot repeating the same moves -> draw
+- Cause: `chooseMove` picked the candidate closest to the target accuracy and only added a 0.2 random tie-break, with no
+  knowledge of the game. Same position -> same move, so the bot king/queen shuffled until threefold repetition or the 50-move
+  rule. In won positions every move is ~100% accurate, so the choice was close to random and made no progress.
+- Fix (`selectBotMove`, `selectStrongMove`): the bot looks ahead on a copy of the game; unless it is clearly losing
+  (<= -150 cp) it avoids moves that end the game as a draw (if an alternative with >= 35% accuracy exists), penalises moves that
+  make a position occur for the 2nd time, prefers pawn moves/captures when the 50-move clock is high, ranks near-ties by
+  engine rank, and plays its strongest moves when winning with a stale clock. Computer-vs-computer uses the same look-ahead.
+- Tests: `test:bot-selection` (21 checks): scripted candidates on a real game (old rule picked the draw move 300/300 times, new
+  0/300), losing bot may still draw, blunder is not preferred to a draw, 50-move case, and three real Stockfish K+Q vs K games
+  against a shuffling king. Before the fix 2 of 3 such games ended as a draw; after it 8 of 8 (and the 3 in the test) end in mate.
+
+All results above come from headless Chromium simulation, not a physical Android device.

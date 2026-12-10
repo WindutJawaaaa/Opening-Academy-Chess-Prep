@@ -15,7 +15,8 @@
     "android:add": "npm run build && cap add android",
     "android:sync": "npm run build && cap sync android",
     "android:open": "cap open android",
-    "android:debug": "npm run build && cap sync android && cd android && ./gradlew assembleDebug"
+    "android:debug": "npm run build && cap sync android && cd android && ./gradlew assembleDebug",
+    "test:bot-selection": "node scripts/test-bot-selection.mjs"
   },
   "dependencies": {
     "@capacitor/android": "8.6.3",

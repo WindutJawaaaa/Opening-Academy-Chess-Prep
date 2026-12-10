@@ -73,6 +73,9 @@ jobs:
       - name: Test board input in pop-up sized windows
         run: npm run test:board-input
 
+      - name: Test bot move choice (no draw by repetition or 50-move)
+        run: npm run test:bot-selection
+
       - name: Build static web assets
         run: npm run build
 

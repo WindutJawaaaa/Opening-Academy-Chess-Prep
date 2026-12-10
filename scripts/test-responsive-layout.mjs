@@ -125,6 +125,14 @@ const snapshot = (page) => page.evaluate(() => {
     scroll: { x: html.scrollWidth - html.clientWidth, y: html.scrollHeight - html.clientHeight,
       bodyX: document.body.scrollWidth - document.body.clientWidth },
     scale: window.visualViewport?.scale ?? 1,
+    cells: (() => {
+      const rects = [...document.querySelectorAll('#boardGrid .sq')].map((el) => el.getBoundingClientRect());
+      if (!rects.length) return null;
+      return { count: rects.length,
+        hmin: Math.min(...rects.map((r) => r.height)), hmax: Math.max(...rects.map((r) => r.height)),
+        wmin: Math.min(...rects.map((r) => r.width)), wmax: Math.max(...rects.map((r) => r.width)),
+        bottom: Math.max(...rects.map((r) => r.bottom)), right: Math.max(...rects.map((r) => r.right)) };
+    })(),
   };
 });
 
@@ -149,6 +157,14 @@ function assertLayout(s, label, { expectMode } = {}) {
   check(Math.abs(board.width - board.height) <= 1, `${label}: board is square (${board.width}x${board.height})`);
   check(board.x >= -1 && board.right <= viewport.width + 1, `${label}: board inside viewport width (x ${board.x}..${board.right} of ${viewport.width})`);
   check(board.y >= -1 && board.bottom <= viewport.height + 1, `${label}: board inside viewport height (y ${board.y}..${board.bottom} of ${viewport.height})`);
+  // Every square is the same size and the last rank is not pushed out of (or squeezed inside) the board.
+  const c = s.cells;
+  check(c && c.count === 64, `${label}: all 64 squares exist`);
+  if (c) {
+    check(c.hmax - c.hmin <= 0.6 && c.wmax - c.wmin <= 0.6, `${label}: all squares are the same size (${c.wmin.toFixed(1)}-${c.wmax.toFixed(1)} wide, ${c.hmin.toFixed(1)}-${c.hmax.toFixed(1)} high)`);
+    check(Math.abs(c.hmin - board.height / 8) <= 0.6 && Math.abs(c.wmin - board.width / 8) <= 0.6, `${label}: squares are exactly 1/8 of the board`);
+    check(c.bottom <= board.bottom + 0.6 && c.right <= board.right + 0.6, `${label}: the last rank and file are inside the board (not cut off)`);
+  }
   check(s.scroll.x <= 1 && s.scroll.bodyX <= 1, `${label}: no horizontal overflow (${s.scroll.x})`);
   check(s.scroll.y <= 1, `${label}: no vertical overflow (${s.scroll.y})`);
   check(s.scale === 1, `${label}: viewport scale unchanged`);

@@ -385,14 +385,16 @@
 
   .board-grid {
     display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    grid-template-rows: repeat(8, 1fr);
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    grid-template-rows: repeat(8, minmax(0, 1fr));
     width: 100%;
     height: 100%;
   }
 
   .sq {
     position: relative;
+    min-width: 0;
+    min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -3577,7 +3579,86 @@ const StockfishWasm = (() => {
     return task;
   }
 
-  async function chooseMove(fen, targetAccuracy = 80, previousAccuracies = []) {
+  // What a candidate would do to the game, looked up on a copy so the live game (history, redo
+  // stack, repetition counts) is never touched. `repeats` is how many times the resulting position
+  // has then occurred (3 = threefold repetition = draw).
+  function assessCandidate(game, move) {
+    if (!game) return { repeats: 1, drawNow: false, resetsClock: false };
+    try {
+      const probe = new ChessGame(game.fen());
+      probe.posCounts = { ...game.posCounts };
+      const played = probe.move({ from: move.from, to: move.to, promotion: move.promotion || undefined });
+      if (!played) return { repeats: 1, drawNow: false, resetsClock: false };
+      return {
+        repeats: probe.posCounts[probe._posKey()] || 1,
+        drawNow: !probe.inCheckmate() && probe.inDraw(),
+        resetsClock: probe.halfMoves === 0
+      };
+    } catch (error) {
+      console.warn("Could not look ahead for repetition:", error);
+      return { repeats: 1, drawNow: false, resetsClock: false };
+    }
+  }
+
+  // A draw is a fine result for the side that is clearly worse; everyone else should play on.
+  const LOSING_CP = -150;
+  const MIN_ACCURACY_TO_AVOID_DRAW = 35;
+
+  // Pick the candidate closest to the wanted accuracy, but do not walk into a draw by repetition,
+  // the 50-move rule or a repeated position when the bot is not worse (those used to end games
+  // because the same position always produced the same move).
+  function selectBotMove({ candidates, game, fen, targetForThisMove: wantedAccuracy, random = Math.random }) {
+    let targetForThisMove = wantedAccuracy;
+    if (!candidates.length) return null;
+    const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
+    const sign = mover === "w" ? 1 : -1;
+    const bestCpWhite = candidates[0].scoreCp;
+    const moverIsLosing = bestCpWhite * sign <= LOSING_CP;
+    const moverIsWinning = bestCpWhite * sign >= 100;
+    const clock = game ? game.halfMoves : 0;
+    // Clearly winning and no pawn move or capture for a while: stop wandering with "good enough"
+    // moves and play the strongest ones, otherwise the 50-move rule ends the game as a draw.
+    if (moverIsWinning && clock >= 30) targetForThisMove = 100;
+    const ranked = candidates.map((move, rank) => {
+      const estimatedAccuracy = TacticalEvaluator.estimateMoveAccuracy(bestCpWhite, move.scoreCp, mover);
+      const look = assessCandidate(game, move);
+      let penalty = 0;
+      if (!moverIsLosing) {
+        if (look.repeats === 2) penalty += moverIsWinning ? 14 : 8;
+        if (clock >= 70 && !look.resetsClock) penalty += clock >= 90 ? 10 : 5;
+      }
+      return {
+        move, estimatedAccuracy, look,
+        // Rank breaks near-ties in favour of the engine's better moves; the random part keeps games varied.
+        // (In a won position every move is ~100% accurate, so without the rank the bot wanders.)
+        distance: Math.abs(estimatedAccuracy - targetForThisMove) + penalty + rank * 0.4 + random() * 0.8
+      };
+    });
+    let pool = ranked;
+    if (!moverIsLosing) {
+      const playOn = ranked.filter(item => !item.look.drawNow && item.estimatedAccuracy >= MIN_ACCURACY_TO_AVOID_DRAW);
+      if (playOn.length) pool = playOn;
+    }
+    pool = pool.slice().sort((a, b) => a.distance - b.distance);
+    return pool[0];
+  }
+
+  // Strongest move for computer-vs-computer, preferring an equally good move over a repetition draw.
+  function selectStrongMove({ candidates, game, fen }) {
+    if (!candidates.length) return null;
+    const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
+    const sign = mover === "w" ? 1 : -1;
+    const bestCp = candidates[0].scoreCp * sign;
+    if (bestCp <= LOSING_CP) return candidates[0];
+    const near = candidates.filter(move => bestCp - move.scoreCp * sign <= 40);
+    const looked = near.map((move, index) => ({ move, index, look: assessCandidate(game, move) }));
+    const playOn = looked.filter(item => !item.look.drawNow);
+    const pool = playOn.length ? playOn : looked;
+    pool.sort((a, b) => (a.look.repeats - b.look.repeats) || (a.index - b.index));
+    return pool[0].move;
+  }
+
+  async function chooseMove(fen, targetAccuracy = 80, previousAccuracies = [], game = null) {
     const result = await analyze(fen, 8, 16);
     const candidates = result.allCandidates;
     if (!candidates.length) return null;
@@ -3586,22 +3667,20 @@ const StockfishWasm = (() => {
       ? previousAccuracies.reduce((sum, value) => sum + Number(value || 0), 0) / previousAccuracies.length
       : target;
     const targetForThisMove = Math.max(0, Math.min(100, target + (target - avg) * 0.6));
-    const mover = fen.split(/\s+/)[1] || "w";
-    const bestCpWhite = candidates[0].scoreCp;
-    const ranked = candidates.map(move => ({
-      move,
-      estimatedAccuracy: TacticalEvaluator.estimateMoveAccuracy(bestCpWhite, move.scoreCp, mover)
-    })).map(item => ({
-      ...item,
-      distance: Math.abs(item.estimatedAccuracy - targetForThisMove) + Math.random() * 0.2
-    })).sort((a, b) => a.distance - b.distance);
+    const picked = selectBotMove({ candidates, game, fen, targetForThisMove });
     return {
-      ...ranked[0].move,
-      estimatedAccuracy: ranked[0].estimatedAccuracy,
+      ...picked.move,
+      estimatedAccuracy: picked.estimatedAccuracy,
       targetForThisMove,
       searchDepth: result.depth,
       candidates: candidates.slice(0, 5)
     };
+  }
+
+  async function chooseStrongMove(fen, depth = 12, game = null) {
+    const result = await analyze(fen, Math.max(8, Number(depth) || 12), 6);
+    const move = selectStrongMove({ candidates: result.allCandidates, game, fen });
+    return move ? { ...move, estimatedAccuracy: 100 } : null;
   }
 
   function variationToSan(fen, pv = []) {
@@ -3629,7 +3708,7 @@ const StockfishWasm = (() => {
     destroyWorker();
   }
 
-  return { ensureReady, analyze, analyzeMove, chooseMove, variationToSan, terminate, abortSearch };
+  return { ensureReady, analyze, analyzeMove, chooseMove, chooseStrongMove, selectBotMove, selectStrongMove, variationToSan, terminate, abortSearch };
 })();
 
 // ============================================================================
@@ -4766,8 +4845,8 @@ function queueBotReply() {
     const requestedFen = current.fen();
     try {
       const choice = isCvc
-        ? await StockfishWasm.analyze(requestedFen, Math.max(8, AppState.analysis.depth), 1).then(result => result.candidates[0] ? { ...result.candidates[0], estimatedAccuracy: 100 } : null)
-        : await StockfishWasm.chooseMove(requestedFen, lockedTarget, AppState.bot.accuracyValues);
+        ? await StockfishWasm.chooseStrongMove(requestedFen, AppState.analysis.depth, current)
+        : await StockfishWasm.chooseMove(requestedFen, lockedTarget, AppState.bot.accuracyValues, current);
       if (generation !== AppState.botGeneration) return;
       if (!AppState.bot.enabled || (AppState.mode !== "bot" && AppState.mode !== "cvc") || AppState.freeReplay.active || AppState.game !== current) {
         AppState.bot.thinking = false;
