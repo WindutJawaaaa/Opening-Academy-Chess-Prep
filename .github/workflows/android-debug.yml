@@ -1,0 +1,97 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build Chess Opening Academy APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+
+      - name: Install Android SDK Platform 36
+        run: sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Install JavaScript dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify bundled app and Stockfish files
+        run: npm run verify
+
+      - name: Test Stockfish UCI handshake and search
+        run: npm run test:engine
+
+      - name: Install Chromium for responsive regression tests
+        run: npx playwright install --with-deps chromium
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          DEBIAN_PRIORITY: critical
+
+      - name: Test responsive WebView layouts
+        run: npm run test:responsive
+
+      - name: Test panel scroll retention
+        run: npm run test:scroll
+
+      - name: Test real touch/wheel scrolling behaviour
+        run: npm run test:scroll-behavior
+        env:
+          SOAK_SECONDS: "60"
+
+      - name: Test board input in pop-up sized windows
+        run: npm run test:board-input
+
+      - name: Build static web assets
+        run: npm run build
+
+      - name: Generate native Android project
+        run: npx cap add android
+
+      - name: Sync local web app into Android
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chess-Opening-Academy-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14

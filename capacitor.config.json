@@ -1,0 +1,24 @@
+{
+  "appId": "com.chessopeningacademy.app",
+  "appName": "Chess Opening Academy",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "hidden": false,
+      "style": "DARK",
+      "insetsHandling": "css",
+      "initialViewportFitValueHint": "cover"
+    },
+    "SplashScreen": {
+      "launchAutoHide": true,
+      "backgroundColor": "#262421",
+      "showSpinner": false
+    }
+  }
+}
