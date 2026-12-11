@@ -1,6 +1,6 @@
 # Chess Opening Academy — Android (Capacitor)
 
-This is the Android packaging project for the existing Chess Opening Academy web app. It keeps the current chess UI and game logic, while bundling Stockfish 19 Lite locally inside the application.
+This is the Android packaging project for the existing Chess Opening Academy web app. It keeps the current chess UI and game logic, while bundling Stockfish 19 Full (single-threaded WASM) locally, with Stockfish 19 Lite as a startup fallback.
 
 ## What is included
 
@@ -9,7 +9,9 @@ This is the Android packaging project for the existing Chess Opening Academy web
 ├── www/                         # Static web app source
 │   ├── index.html
 │   └── engine/
-│       ├── stockfish-19-lite-single.js
+│       ├── stockfish-19-single.js             # Full engine (primary)
+│       ├── stockfish-19-single.wasm
+│       ├── stockfish-19-lite-single.js        # Lite fallback
 │       └── stockfish-19-lite-single.wasm
 ├── dist/                        # Generated web build (not committed)
 ├── capacitor.config.json
@@ -20,6 +22,8 @@ This is the Android packaging project for the existing Chess Opening Academy web
 ```
 
 - Stockfish JS and WASM are packaged in `www/engine/`; the app does not download the chess engine from a CDN.
+- Stockfish 19 Full single-threaded is used first for stronger analysis and play. If it cannot initialize, the app starts the local Lite engine as a fallback. Both builds are offline-capable; the Full WASM file is about 95 MB and takes more storage and initial loading time.
+- Bot searches use bounded thinking-time budgets (about 0.75–2.2 seconds by strength setting) and the move picker checks repetitions, likely PV loops, immediate draws, and 50-move clock resets before choosing among near-equal moves.
 - The engine is started in a Web Worker and communicates through UCI.
 - Capacitor serves the bundled app from its local HTTPS origin, so the worker and its sibling WASM file remain on the same origin.
 - The web app and local engine can run without internet. The online Lichess opening database and optional remote animation libraries still need internet.
@@ -82,8 +86,8 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 ## Testing note
 
-The static web bundle, JavaScript syntax, local Stockfish UCI handshake/search, Capacitor asset sync, and Android Gradle debug build have been verified. The APK is at `android/app/build/outputs/apk/debug/app-debug.apk`. The GitHub Actions workflow repeats the project and Stockfish UCI checks before building; the APK has not been installed on a physical device.
+For this engine update, `npm run verify`, `npm run test:engine`, `npm run test:engine-logic` (11 move-selection checks), the static web build, and inline JavaScript syntax passed. The Android APK was not rebuilt or installed as part of this update. The GitHub Actions workflow can be used to generate a fresh debug APK; physical-device performance and the first Full-engine initialization still need to be checked on the target phone.
 
 ## Stockfish license
 
-The supplied `stockfish-19-lite-single.js` identifies itself as GPL-3.0. The full GPL-3.0 license text is included at `LICENSES/GPL-3.0.txt`; the engine's original source notices remain in the JS file. Keep those notices intact and comply with the applicable GPL terms when redistributing the engine or a combined application.
+Both supplied Stockfish 19 JS builds identify themselves as GPLv3. The full GPL-3.0 license text is included at `LICENSES/GPL-3.0.txt`; the engine's original source notices remain in their JS files. Keep those notices intact and comply with the applicable GPL terms when redistributing the engine or a combined application.

@@ -2,7 +2,7 @@
   "name": "chess-opening-academy-android",
   "version": "1.0.0",
   "private": true,
-  "description": "Chess Opening Academy Android app powered by locally bundled Stockfish 19 Lite WASM.",
+  "description": "Chess Opening Academy Android app powered by Stockfish 19 Full WASM with a local Lite fallback.",
   "license": "UNLICENSED",
   "scripts": {
     "verify": "node scripts/verify-project.mjs",
@@ -16,7 +16,9 @@
     "android:sync": "npm run build && cap sync android",
     "android:open": "cap open android",
     "android:debug": "npm run build && cap sync android && cd android && ./gradlew assembleDebug",
-    "test:bot-selection": "node scripts/test-bot-selection.mjs"
+    "test:bot-selection": "node scripts/test-bot-selection.mjs",
+    "test:engine-queue": "node scripts/test-engine-queue.mjs",
+    "test:engine-logic": "node scripts/test-engine-logic.mjs"
   },
   "dependencies": {
     "@capacitor/android": "8.6.3",

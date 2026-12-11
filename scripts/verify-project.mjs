@@ -7,6 +7,8 @@ const required = [
   'package.json',
   'capacitor.config.json',
   'www/index.html',
+  'www/engine/stockfish-19-single.js',
+  'www/engine/stockfish-19-single.wasm',
   'www/engine/stockfish-19-lite-single.js',
   'www/engine/stockfish-19-lite-single.wasm',
   '.github/workflows/android-debug.yml',
@@ -21,8 +23,10 @@ const html = fs.readFileSync(path.join(root, 'www/index.html'), 'utf8');
 const config = JSON.parse(fs.readFileSync(path.join(root, 'capacitor.config.json'), 'utf8'));
 const manifestPath = path.join(root, 'android/app/src/main/AndroidManifest.xml');
 const manifest = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf8') : null;
-const engineJsPath = path.join(root, 'www/engine/stockfish-19-lite-single.js');
-const engineWasmPath = path.join(root, 'www/engine/stockfish-19-lite-single.wasm');
+const engineJsPath = path.join(root, 'www/engine/stockfish-19-single.js');
+const engineWasmPath = path.join(root, 'www/engine/stockfish-19-single.wasm');
+const liteEngineJsPath = path.join(root, 'www/engine/stockfish-19-lite-single.js');
+const liteEngineWasmPath = path.join(root, 'www/engine/stockfish-19-lite-single.wasm');
 const editorOpen = html.slice(
   html.indexOf('function openPositionEditor()'),
   html.indexOf('function cancelPositionEditor()'),
@@ -53,9 +57,9 @@ const checks = [
   ['Capacitor app name is configured', config.appName === 'Chess Opening Academy'],
   ['Android app ID is valid', /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(config.appId)],
   ['Capacitor SystemBars keeps both bars visible and passes CSS insets', config.plugins?.SystemBars?.hidden === false && config.plugins.SystemBars.style === 'DARK' && config.plugins.SystemBars.insetsHandling === 'css' && config.plugins.SystemBars.initialViewportFitValueHint === 'cover'],
-  ['Stockfish worker URL is local', html.includes('./engine/stockfish-19-lite-single.js')],
+  ['Full Stockfish worker is local with a Lite fallback', html.includes('./engine/stockfish-19-single.js') && html.includes('./engine/stockfish-19-lite-single.js')],
   ['HTML creates a Web Worker', /new\s+Worker\s*\(/.test(html)],
-  ['Stockfish files are bundled together', fs.statSync(engineJsPath).size > 1000 && fs.statSync(engineWasmPath).size > 100000],
+  ['Full and Lite Stockfish JS/WASM pairs are bundled', fs.statSync(engineJsPath).size > 1000 && fs.statSync(engineWasmPath).size > 50000000 && fs.statSync(liteEngineJsPath).size > 1000 && fs.statSync(liteEngineWasmPath).size > 100000],
   ['App shell uses a user-zoomable device WebView viewport', /<meta[^>]+name="viewport"[^>]+width=device-width[^>]+initial-scale=1(?:\.0)?/i.test(html) && !/maximum-scale\s*=\s*1|user-scalable\s*=\s*no/i.test(html)],
   ['Viewport enables edge-to-edge safe-area reporting', /<meta[^>]+name="viewport"[^>]+viewport-fit=cover/i.test(html) && html.includes('--safe-area-inset-top, env(safe-area-inset-top, 0px)') && html.includes('--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)')],
   ['Responsive workspace follows WebView resize events', /function installResponsiveViewportHandling\(\)/.test(html) && /new ResizeObserver\(/.test(html)],

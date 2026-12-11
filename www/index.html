@@ -2335,8 +2335,8 @@ html body textarea {
           <option value="w" selected>White</option>
           <option value="b">Black</option>
         </select>
-        <div class="bot-strength-heading"><label class="bot-setting-label" for="botStrengthRange">Bot move quality</label><strong id="botStrengthValue">80%</strong></div>
-        <input id="botStrengthRange" class="bot-strength-range" type="range" min="30" max="100" value="80" step="1" />
+        <div class="bot-strength-heading"><label class="bot-setting-label" for="botStrengthRange">Bot move quality</label><strong id="botStrengthValue">95%</strong></div>
+        <input id="botStrengthRange" class="bot-strength-range" type="range" min="30" max="100" value="95" step="1" />
         <div class="bot-strength-scale"><span>30%</span><span>100%</span></div>
         <button class="new-game-start bot-start-button" id="btnStartBotGame">Start Game</button>
       </section>
@@ -2523,7 +2523,7 @@ html body textarea {
     <button class="bottom-nav-item" data-lobby-action="recent"><svg viewBox="0 0 24 24"><path d="M2 10c3-3 6-4 10-4s7 1 10 4M4 10l2 9h12l2-9M8 13h8M10 16h4"/><circle cx="12" cy="10" r="2"/></svg><span>Recent</span></button>
     <button class="bottom-nav-item" data-lobby-action="settings"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="7" cy="6" r="1" fill="currentColor"/><circle cx="7" cy="12" r="1" fill="currentColor"/><circle cx="7" cy="18" r="1" fill="currentColor"/></svg><span>More</span></button>
   </nav>
-  <footer class="lobby-footer">Opening Academy · Practice, understand, and master your openings</footer>
+  <footer class="lobby-footer">Opening Academy · Practice, understand, and master your openings · <span id="buildStamp" data-build="__BUILD_ID__"></span></footer>
 </section>
 
 <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
@@ -3385,15 +3385,63 @@ const TacticalEvaluator = (() => {
   return { estimateMoveAccuracy };
 })();
 
-// Stockfish.js 19 Lite single-threaded WebAssembly build (local files).
-// This JS file is itself the Web Worker entry point. Its matching .wasm file
-// must remain beside it with the same basename. No CDN or Blob worker is used.
+// Stockfish.js 19 Full single-threaded WebAssembly is primary; Lite is the offline fallback.
+// Each JS file is itself the Web Worker entry point. Its matching .wasm file must
+// remain beside it with the same basename. No CDN or Blob worker is used.
 const StockfishWasm = (() => {
-  const ENGINE_JS = "./engine/stockfish-19-lite-single.js";
+  // Full single-threaded WASM is primary. Lite remains available as an offline fallback.
+  const ENGINE_OPTIONS = [
+    { js: "./engine/stockfish-19-single.js", label: "Stockfish 19 Full", hash: 64 },
+    { js: "./engine/stockfish-19-lite-single.js", label: "Stockfish 19 Lite (fallback)", hash: 32 }
+  ];
   let worker = null;
   let readyPromise = null;
   let activeSearch = null;
   let commandQueue = Promise.resolve();
+  let draining = null;
+  let finishDrain = null;
+  let drainTimer = null;
+  let analysisSeq = 0;      // every foreground request invalidates queued background analyses
+  let currentEngine = ENGINE_OPTIONS[0];
+
+  function supersededError() {
+    const error = new Error("Stockfish search was superseded by a newer request.");
+    error.superseded = true;
+    return error;
+  }
+
+  // The engine answers every `go` with exactly one `bestmove`. If we give up on a search (timeout) we
+  // must still consume that bestmove, otherwise it would be taken as the answer of the NEXT search.
+  function drainStoppedSearch(ms = 3000) {
+    if (drainTimer) clearTimeout(drainTimer);
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    finishDrain = finish;
+    drainTimer = setTimeout(() => { drainTimer = null; destroyWorker(); }, ms);
+    activeSearch = {
+      onLine: line => {
+        if (!line.startsWith("bestmove ")) return;
+        if (drainTimer) clearTimeout(drainTimer);
+        drainTimer = null;
+        activeSearch = null;
+        draining = null;
+        finishDrain = null;
+        finish();
+      },
+      reject: () => {}
+    };
+    draining = done;
+  }
+
+  // An analysis of a position the player has already left must not make the bot (or the analysis of the
+  // new position) wait behind it: stop it, the engine then returns at once with what it has.
+  function interruptStale() {
+    const active = activeSearch;
+    if (active?.interruptible && !active.interrupted) {
+      active.interrupted = true;
+      try { worker?.postMessage("stop"); } catch (_) {}
+    }
+  }
 
   function rejectActive(error) {
     const active = activeSearch;
@@ -3407,6 +3455,12 @@ const StockfishWasm = (() => {
     worker = null;
     readyPromise = null;
     activeSearch = null;
+    if (drainTimer) clearTimeout(drainTimer);
+    drainTimer = null;
+    draining = null;
+    const releaseDrain = finishDrain;
+    finishDrain = null;
+    releaseDrain?.();
   }
 
   function handleWorkerFailure(event) {
@@ -3419,7 +3473,8 @@ const StockfishWasm = (() => {
   function onLine(line) {
     if (line === "uciok" && activeSearch?.handshake === "uci") {
       worker.postMessage("setoption name Threads value 1");
-      worker.postMessage("setoption name Hash value 32");
+      worker.postMessage("setoption name Hash value " + (currentEngine?.hash || 32));
+      worker.postMessage("setoption name UCI_ShowWDL value false");
       worker.postMessage("isready");
       activeSearch.handshake = "ready";
       return;
@@ -3433,6 +3488,54 @@ const StockfishWasm = (() => {
     if (activeSearch?.onLine) activeSearch.onLine(line);
   }
 
+  async function startWorker(engine) {
+    currentEngine = engine;
+    const engineUrl = new URL(engine.js, document.baseURI);
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        const failedWorker = worker;
+        worker = null;
+        activeSearch = null;
+        try { failedWorker?.terminate(); } catch (_) {}
+        reject(error);
+      };
+      const timeout = setTimeout(() => fail(new Error(engine.label + " initialization timed out after 60 seconds.")), 60000);
+      try {
+        worker = new Worker(engineUrl.href, { name: engine.label.toLowerCase().replace(/[^a-z0-9]+/g, "-") });
+        worker.onmessage = event => {
+          if (typeof event.data === "string") onLine(event.data.trim());
+        };
+        worker.onerror = event => {
+          const error = new Error(engine.label + " worker failed: " + (event?.message || event?.type || "Unknown worker error"));
+          if (activeSearch?.handshake) fail(error);
+          else handleWorkerFailure({ message: error.message });
+        };
+        worker.onmessageerror = () => {
+          const error = new Error(engine.label + " returned an unreadable worker message.");
+          if (activeSearch?.handshake) fail(error);
+          else handleWorkerFailure({ message: error.message });
+        };
+        activeSearch = {
+          handshake: "uci",
+          resolveReady: () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            resolve();
+          },
+          rejectReady: fail
+        };
+        worker.postMessage("uci");
+      } catch (error) {
+        fail(error);
+      }
+    });
+  }
+
   async function ensureReady() {
     if (readyPromise) return readyPromise;
     if (worker) return;
@@ -3442,27 +3545,21 @@ const StockfishWasm = (() => {
     }
 
     readyPromise = (async () => {
-      const engineUrl = new URL(ENGINE_JS, document.baseURI);
-      worker = new Worker(engineUrl.href, { name: "stockfish-19-lite-single" });
-      worker.onmessage = event => {
-        if (typeof event.data === "string") onLine(event.data.trim());
-      };
-      worker.onerror = event => handleWorkerFailure(event);
-      worker.onmessageerror = event => handleWorkerFailure({ message: "Worker message could not be decoded" });
-
-      await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
+      let lastError = null;
+      for (const engine of ENGINE_OPTIONS) {
+        try {
+          await startWorker(engine);
+          if (engine !== ENGINE_OPTIONS[0]) console.warn("Full Stockfish unavailable; using Lite fallback.", lastError);
+          return { label: currentEngine.label };
+        } catch (error) {
+          lastError = error;
+          try { worker?.terminate(); } catch (_) {}
+          worker = null;
           activeSearch = null;
-          reject(new Error("Stockfish UCI initialization timed out after 45 seconds."));
-        }, 45000);
-        activeSearch = {
-          handshake: "uci",
-          resolveReady: () => { clearTimeout(timeout); resolve(); },
-          rejectReady: error => { clearTimeout(timeout); reject(error); }
-        };
-        try { worker.postMessage("uci"); }
-        catch (error) { clearTimeout(timeout); activeSearch = null; reject(error); }
-      });
+          draining = null;
+        }
+      }
+      throw new Error("Stockfish could not start. Full: " + (lastError?.message || "unavailable") + ". Lite fallback also failed.");
     })().catch(error => {
       destroyWorker();
       throw error;
@@ -3485,45 +3582,56 @@ const StockfishWasm = (() => {
     const pv = line.slice(line.indexOf(" pv ") + 4).trim().split(/\s+/);
     const uci = pv[0];
     if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uci || "")) return null;
-    return { depth, multipv, nodes, nps, scoreCp: turn === "w" ? cp : -cp, uci, pv };
+    const bound = /\b(lowerbound|upperbound)\b/.test(line);
+    return { depth, multipv, nodes, nps, bound, scoreCp: turn === "w" ? cp : -cp, uci, pv };
   }
 
-  function searchNow(fen, depth, multipv, searchMoves = []) {
-    return ensureReady().then(() => new Promise((resolve, reject) => {
-      const turn = fen.split(/\s+/)[1] || "w";
-      const lines = new Map();
-      const timeout = setTimeout(() => {
-        try { worker?.postMessage("stop"); } catch (_) {}
-        activeSearch = null;
-        reject(new Error("Stockfish search timed out."));
-      }, 60000);
-      activeSearch = {
-        onLine: line => {
+  function searchNow(fen, depth, multipv, searchMoves = [], interruptible = false, timeMs = null) {
+    return ensureReady().then(async () => {
+      if (draining) await draining;
+      await ensureReady();
+      return new Promise((resolve, reject) => {
+        const turn = fen.split(/\s+/)[1] || "w";
+        const lines = new Map();
+        const boundedTime = timeMs !== null && timeMs !== undefined && Number.isFinite(Number(timeMs))
+          ? Math.max(150, Math.min(20000, Number(timeMs))) : null;
+        const search = { interruptible, interrupted: false, kind: interruptible ? "analysis" : "foreground" };
+        const timeout = setTimeout(() => {
+          try { worker?.postMessage("stop"); } catch (_) {}
+          drainStoppedSearch();
+          reject(new Error("Stockfish search timed out."));
+        }, boundedTime ? boundedTime + 12000 : 60000);
+        search.onLine = line => {
           const item = parseInfo(line, turn);
           if (item) {
             const old = lines.get(item.multipv);
-            if (!old || item.depth >= old.depth) lines.set(item.multipv, item);
+            // A lower/upper bound is only a partial score of an unfinished iteration: keep an exact line if we have one.
+            const take = !old || (item.bound ? false : (item.depth >= old.depth || old.bound));
+            if (take) lines.set(item.multipv, item);
           }
           if (line.startsWith("bestmove ")) {
             clearTimeout(timeout);
-            const candidates = [...lines.values()].sort((a, b) => a.multipv - b.multipv);
             activeSearch = null;
+            if (search.interrupted) { reject(supersededError()); return; }
+            const candidates = [...lines.values()].sort((a, b) => a.multipv - b.multipv);
             resolve({ candidates, depth: candidates.length ? Math.max(...candidates.map(x => x.depth)) : 0, bestmove: line });
           }
-        },
-        reject: error => { clearTimeout(timeout); activeSearch = null; reject(error); }
-      };
-      try {
-        worker.postMessage("setoption name MultiPV value " + Math.max(1, Math.min(32, Number(multipv) || 1)));
-        worker.postMessage("position fen " + fen);
-        const searchMoveText = searchMoves.length ? " searchmoves " + searchMoves.join(" ") : "";
-        worker.postMessage("go depth " + Math.max(1, Math.min(40, Number(depth) || 1)) + searchMoveText);
-      } catch (error) {
-        clearTimeout(timeout);
-        activeSearch = null;
-        reject(error);
-      }
-    }));
+        };
+        search.reject = error => { clearTimeout(timeout); activeSearch = null; reject(error); };
+        activeSearch = search;
+        try {
+          worker.postMessage("setoption name MultiPV value " + Math.max(1, Math.min(32, Number(multipv) || 1)));
+          worker.postMessage("position fen " + fen);
+          const searchMoveText = searchMoves.length ? " searchmoves " + searchMoves.join(" ") : "";
+          const go = "go" + searchMoveText + " depth " + Math.max(1, Math.min(40, Number(depth) || 1)) + (boundedTime ? " movetime " + Math.round(boundedTime) : "");
+          worker.postMessage(go);
+        } catch (error) {
+          clearTimeout(timeout);
+          activeSearch = null;
+          reject(error);
+        }
+      });
+    });
   }
 
   function mapEngineResult(fen, result) {
@@ -3552,13 +3660,19 @@ const StockfishWasm = (() => {
       depth: result.depth,
       nodes: Math.max(0, ...result.candidates.map(item => item.nodes || 0)),
       nps: Math.max(0, ...result.candidates.map(item => item.nps || 0)),
-      engine: "Stockfish 19 Lite WASM"
+      engine: currentEngine?.label || "Stockfish 19"
     };
   }
 
-  function analyze(fen, depth = 14, multipv = 8) {
+  // options.interruptible: a background analysis that may be stopped as soon as anything newer is requested.
+  function analyze(fen, depth = 14, multipv = 8, options = {}) {
+    const interruptible = Boolean(options.interruptible);
+    const id = ++analysisSeq;
+    const timeMs = options.timeMs;
+    interruptStale();
     const task = commandQueue.then(async () => {
-      const result = await searchNow(fen, depth, multipv);
+      if (id !== analysisSeq) throw supersededError();
+      const result = await searchNow(fen, depth, multipv, [], interruptible, timeMs);
       return mapEngineResult(fen, result);
     });
     commandQueue = task.catch(() => undefined);
@@ -3569,8 +3683,9 @@ const StockfishWasm = (() => {
     if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(String(uci || ""))) {
       return Promise.reject(new Error("Invalid UCI move supplied for review."));
     }
+    interruptStale();
     const task = commandQueue.then(async () => {
-      const result = await searchNow(fen, depth, 1, [uci]);
+      const result = await searchNow(fen, depth, 1, [uci], false, Math.max(800, Math.min(3500, depth * 140)));
       const mapped = mapEngineResult(fen, result);
       if (!mapped.candidates.length) throw new Error("Stockfish did not evaluate the played move.");
       return mapped.candidates[0];
@@ -3583,86 +3698,140 @@ const StockfishWasm = (() => {
   // stack, repetition counts) is never touched. `repeats` is how many times the resulting position
   // has then occurred (3 = threefold repetition = draw).
   function assessCandidate(game, move) {
-    if (!game) return { repeats: 1, drawNow: false, resetsClock: false };
+    if (!game) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
     try {
       const probe = new ChessGame(game.fen());
       probe.posCounts = { ...game.posCounts };
-      const played = probe.move({ from: move.from, to: move.to, promotion: move.promotion || undefined });
-      if (!played) return { repeats: 1, drawNow: false, resetsClock: false };
+      const pv = Array.isArray(move.pv) && move.pv.length ? move.pv : [move.uci || (move.from + move.to + (move.promotion || ""))];
+      let first = null;
+      let pvDraw = false;
+      let pvRepeat = false;
+      for (const raw of pv.slice(0, 10)) {
+        const uci = String(raw || "");
+        if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uci)) break;
+        const played = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || undefined });
+        if (!played) break;
+        if (!first) first = played;
+        const count = probe.posCounts[probe._posKey()] || 1;
+        if (count >= 2) pvRepeat = true;
+        if (!probe.inCheckmate() && probe.inDraw()) {
+          pvDraw = true;
+          break;
+        }
+      }
+      if (!first) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
+      const firstProbe = new ChessGame(game.fen());
+      firstProbe.posCounts = { ...game.posCounts };
+      firstProbe.move({ from: move.from, to: move.to, promotion: move.promotion || undefined });
+      const repeats = firstProbe.posCounts[firstProbe._posKey()] || 1;
       return {
-        repeats: probe.posCounts[probe._posKey()] || 1,
-        drawNow: !probe.inCheckmate() && probe.inDraw(),
-        resetsClock: probe.halfMoves === 0
+        repeats,
+        drawNow: !firstProbe.inCheckmate() && firstProbe.inDraw(),
+        resetsClock: firstProbe.halfMoves === 0,
+        pvDraw,
+        pvRepeat
       };
     } catch (error) {
       console.warn("Could not look ahead for repetition:", error);
-      return { repeats: 1, drawNow: false, resetsClock: false };
+      return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
     }
   }
 
-  // A draw is a fine result for the side that is clearly worse; everyone else should play on.
-  const LOSING_CP = -150;
-  const MIN_ACCURACY_TO_AVOID_DRAW = 35;
+  // A draw is an acceptable result for the side that is clearly worse; otherwise the bot
+  // actively avoids immediate draws, repeated positions and PVs that cycle into a draw.
+  const LOSING_CP = -180;
+  const MIN_ACCURACY_TO_AVOID_DRAW = 25;
+  const MAX_CP_LOSS_TO_AVOID_LOOP = 250;
 
-  // Pick the candidate closest to the wanted accuracy, but do not walk into a draw by repetition,
-  // the 50-move rule or a repeated position when the bot is not worse (those used to end games
-  // because the same position always produced the same move).
   function selectBotMove({ candidates, game, fen, targetForThisMove: wantedAccuracy, random = Math.random }) {
-    let targetForThisMove = wantedAccuracy;
     if (!candidates.length) return null;
     const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
     const sign = mover === "w" ? 1 : -1;
     const bestCpWhite = candidates[0].scoreCp;
-    const moverIsLosing = bestCpWhite * sign <= LOSING_CP;
-    const moverIsWinning = bestCpWhite * sign >= 100;
+    const bestCpMover = bestCpWhite * sign;
+    const moverIsLosing = bestCpMover <= LOSING_CP;
+    const moverIsWinning = bestCpMover >= 100;
     const clock = game ? game.halfMoves : 0;
-    // Clearly winning and no pawn move or capture for a while: stop wandering with "good enough"
-    // moves and play the strongest ones, otherwise the 50-move rule ends the game as a draw.
-    if (moverIsWinning && clock >= 30) targetForThisMove = 100;
+    let targetForThisMove = Number.isFinite(wantedAccuracy) ? wantedAccuracy : 95;
+    if (moverIsWinning && (targetForThisMove >= 90 || clock >= 30)) targetForThisMove = 100;
+
     const ranked = candidates.map((move, rank) => {
       const estimatedAccuracy = TacticalEvaluator.estimateMoveAccuracy(bestCpWhite, move.scoreCp, mover);
       const look = assessCandidate(game, move);
+      const cpLoss = Math.max(0, bestCpMover - move.scoreCp * sign);
       let penalty = 0;
       if (!moverIsLosing) {
-        if (look.repeats === 2) penalty += moverIsWinning ? 14 : 8;
-        if (clock >= 70 && !look.resetsClock) penalty += clock >= 90 ? 10 : 5;
+        if (look.repeats >= 2) penalty += 80;
+        if (look.pvDraw) penalty += 120;
+        if (look.pvRepeat) penalty += 55;
+        if (clock >= 85 && !look.resetsClock) penalty += 35;
       }
       return {
-        move, estimatedAccuracy, look,
-        // Rank breaks near-ties in favour of the engine's better moves; the random part keeps games varied.
-        // (In a won position every move is ~100% accurate, so without the rank the bot wanders.)
-        distance: Math.abs(estimatedAccuracy - targetForThisMove) + penalty + rank * 0.4 + random() * 0.8
+        move, estimatedAccuracy, look, cpLoss,
+        distance: Math.abs(estimatedAccuracy - targetForThisMove) + penalty + rank * 0.65 + random() * 0.12
       };
     });
+
     let pool = ranked;
     if (!moverIsLosing) {
-      const playOn = ranked.filter(item => !item.look.drawNow && item.estimatedAccuracy >= MIN_ACCURACY_TO_AVOID_DRAW);
-      if (playOn.length) pool = playOn;
+      const safe = ranked.filter(item =>
+        !item.look.drawNow && item.look.repeats < 2 && !item.look.pvDraw && !item.look.pvRepeat &&
+        item.cpLoss <= MAX_CP_LOSS_TO_AVOID_LOOP &&
+        item.estimatedAccuracy >= MIN_ACCURACY_TO_AVOID_DRAW
+      );
+      if (safe.length) pool = safe;
+      else {
+        const noPredictedDrawOrLoop = ranked.filter(item =>
+          !item.look.drawNow && !item.look.pvDraw && !item.look.pvRepeat && item.cpLoss <= 350
+        );
+        if (noPredictedDrawOrLoop.length) pool = noPredictedDrawOrLoop;
+        else {
+          const noImmediateDraw = ranked.filter(item => !item.look.drawNow && item.cpLoss <= 350);
+          if (noImmediateDraw.length) pool = noImmediateDraw;
+          else pool = ranked.filter(item => item.move === candidates[0]);
+        }
+      }
+      if (clock >= 95) {
+        const resets = pool.filter(item => item.look.resetsClock && item.cpLoss <= 350);
+        if (resets.length) pool = resets;
+      }
     }
     pool = pool.slice().sort((a, b) => a.distance - b.distance);
     return pool[0];
   }
 
-  // Strongest move for computer-vs-computer, preferring an equally good move over a repetition draw.
   function selectStrongMove({ candidates, game, fen }) {
     if (!candidates.length) return null;
     const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
     const sign = mover === "w" ? 1 : -1;
     const bestCp = candidates[0].scoreCp * sign;
     if (bestCp <= LOSING_CP) return candidates[0];
-    const near = candidates.filter(move => bestCp - move.scoreCp * sign <= 40);
-    const looked = near.map((move, index) => ({ move, index, look: assessCandidate(game, move) }));
-    const playOn = looked.filter(item => !item.look.drawNow);
-    const pool = playOn.length ? playOn : looked;
-    pool.sort((a, b) => (a.look.repeats - b.look.repeats) || (a.index - b.index));
+    const near = candidates.filter(move => bestCp - move.scoreCp * sign <= 250);
+    const looked = near.map((move, index) => ({ move, index, look: assessCandidate(game, move), loss: bestCp - move.scoreCp * sign }));
+    let pool = looked.filter(item => !item.look.drawNow && item.look.repeats < 2 && !item.look.pvDraw && !item.look.pvRepeat && item.loss <= MAX_CP_LOSS_TO_AVOID_LOOP);
+    if (!pool.length) pool = looked.filter(item => !item.look.drawNow && !item.look.pvDraw && !item.look.pvRepeat);
+    if (!pool.length) pool = looked.filter(item => !item.look.drawNow);
+    if (!pool.length) pool = looked;
+    pool.sort((a, b) => (a.look.resetsClock === b.look.resetsClock ? 0 : a.look.resetsClock ? -1 : 1) || (a.look.repeats - b.look.repeats) || (a.look.pvDraw === b.look.pvDraw ? 0 : a.look.pvDraw ? 1 : -1) || (a.index - b.index));
     return pool[0].move;
   }
 
-  async function chooseMove(fen, targetAccuracy = 80, previousAccuracies = [], game = null) {
-    const result = await analyze(fen, 8, 16);
+  // Time-boxed full-engine searches keep strong play responsive in Android WebView.
+  function botSearchParams(targetAccuracy) {
+    const target = Number.isFinite(Number(targetAccuracy)) ? Number(targetAccuracy) : 95;
+    if (target >= 97) return { depth: 18, multipv: 4, timeMs: 2200 };
+    if (target >= 90) return { depth: 16, multipv: 5, timeMs: 1700 };
+    if (target >= 80) return { depth: 14, multipv: 6, timeMs: 1300 };
+    if (target >= 65) return { depth: 12, multipv: 8, timeMs: 950 };
+    return { depth: 10, multipv: 10, timeMs: 750 };
+  }
+
+  async function chooseMove(fen, targetAccuracy = 95, previousAccuracies = [], game = null) {
+    const params = botSearchParams(targetAccuracy);
+    const result = await analyze(fen, params.depth, params.multipv, { timeMs: params.timeMs });
     const candidates = result.allCandidates;
     if (!candidates.length) return null;
-    const target = Math.max(30, Math.min(100, Number(targetAccuracy) || 80));
+    const target = Math.max(30, Math.min(100, Number.isFinite(Number(targetAccuracy)) ? Number(targetAccuracy) : 95));
     const avg = previousAccuracies.length
       ? previousAccuracies.reduce((sum, value) => sum + Number(value || 0), 0) / previousAccuracies.length
       : target;
@@ -3678,7 +3847,8 @@ const StockfishWasm = (() => {
   }
 
   async function chooseStrongMove(fen, depth = 12, game = null) {
-    const result = await analyze(fen, Math.max(8, Number(depth) || 12), 6);
+    const params = botSearchParams(100);
+    const result = await analyze(fen, Math.max(14, Number(depth) || params.depth), 4, { timeMs: Math.max(params.timeMs, 1500) });
     const move = selectStrongMove({ candidates: result.allCandidates, game, fen });
     return move ? { ...move, estimatedAccuracy: 100 } : null;
   }
@@ -3708,7 +3878,8 @@ const StockfishWasm = (() => {
     destroyWorker();
   }
 
-  return { ensureReady, analyze, analyzeMove, chooseMove, chooseStrongMove, selectBotMove, selectStrongMove, variationToSan, terminate, abortSearch };
+  function engineLabel() { return currentEngine?.label || "Stockfish 19"; }
+  return { ensureReady, analyze, analyzeMove, chooseMove, chooseStrongMove, botSearchParams, selectBotMove, selectStrongMove, variationToSan, terminate, abortSearch, engineLabel };
 })();
 
 // ============================================================================
@@ -3822,7 +3993,7 @@ const AppState = {
   arrowStartSq: null,
   autoPlayTimer: null,
   botGeneration: 0,
-  bot: { enabled: false, humanSide: "w", targetAccuracy: 80, accuracyValues: [], lastMoveAccuracy: null, lastHumanReview: null, thinking: false, timer: null, watchdog: null },
+  bot: { enabled: false, humanSide: "w", targetAccuracy: 95, accuracyValues: [], lastMoveAccuracy: null, lastHumanReview: null, thinking: false, timer: null, watchdog: null },
   freeReplay: { active: false, originalGame: null },
   review: { moves: [], status: "idle", progress: 0, result: null, selectedPly: null, error: "" },
   analysis: { active: false, depth: 14, multiPv: 3, status: "idle", requestId: 0 },
@@ -4350,7 +4521,8 @@ function updateEvalBarAndStatus() {
   let label = evalRes ? "0.0" : "…";
   if (evalRes && Math.abs(cp) > 90000) {
     whitePct = cp > 0 ? 100 : 0;
-    label = cp > 0 ? "#W" : "#B";
+    const mateIn = Math.round((100000 - Math.abs(cp)) / 100);
+    label = mateIn >= 1 ? `#${mateIn}` : (cp > 0 ? "#W" : "#B");
   } else if (evalRes) {
     const pawns = cp / 100;
     whitePct = Math.max(6, Math.min(94, 50 + (Math.atan(pawns / 2.2) / (Math.PI / 2)) * 46));
@@ -5304,9 +5476,10 @@ function requestStockfishAnalysis(fen = AppState.game.fen()) {
   const requestId = ++AppState.analysis.requestId;
   const depth = AppState.analysis.depth;
   const multiPv = 3;
+  const timeMs = depth >= 22 ? 5500 : depth >= 18 ? 3800 : depth >= 14 ? 2500 : depth >= 12 ? 1600 : 900;
   AppState.analysis.status = "running";
   AppState.stockfishPendingFen = fen;
-  StockfishWasm.analyze(fen, depth, multiPv).then(result => {
+  StockfishWasm.analyze(fen, depth, multiPv, { interruptible: true, timeMs }).then(result => {
     if (requestId !== AppState.analysis.requestId) return;
     if (AppState.stockfishPendingFen === fen) AppState.stockfishPendingFen = null;
     if (AppState.game.fen() !== fen) return;
@@ -5319,6 +5492,8 @@ function requestStockfishAnalysis(fen = AppState.game.fen()) {
   }).catch(error => {
     if (requestId !== AppState.analysis.requestId) return;
     if (AppState.stockfishPendingFen === fen) AppState.stockfishPendingFen = null;
+    // Stopped on purpose because something newer needed the engine: not an error, nothing to retry here.
+    if (error?.superseded) { AppState.analysis.status = "idle"; return; }
     AppState.analysis.status = "error";
     AppState.analysis.errorFen = fen;
     console.warn("Stockfish analysis unavailable:", error);
@@ -5342,6 +5517,14 @@ function refreshStockfishAnalysis() {
 // Panel touch state: renders requested during a touch gesture are deferred until it ends.
 let panelTouchActive = false;
 let panelRenderQueued = false;
+// Shows which build is installed (the build script writes the commit id into data-build).
+function showBuildStamp() {
+  const el = document.getElementById("buildStamp");
+  if (!el) return;
+  const raw = el.dataset.build || "";
+  el.textContent = "build " + (raw.startsWith("__") ? "dev" : raw);
+}
+
 function installPanelTouchGuard() {
   const body = document.getElementById("panelBody");
   if (!body || body.dataset.touchGuard) return;
@@ -5481,8 +5664,8 @@ function renderFreePlayPanelHtml() {
     ? (AppState.bot.accuracyValues.reduce((sum, value) => sum + value, 0) / AppState.bot.accuracyValues.length).toFixed(1)
     : "—";
   const botInfo = computerVsComputer
-    ? `<div class="card bot-live-stats"><div class="card-title"><span>Local Stockfish 19 Lite</span><strong style="color:#b4e87e;">Both sides</strong></div><small style="color:var(--text-muted);">One local engine process alternates legal moves for White and Black.</small></div>`
-    : botMode ? `<div class="card bot-live-stats"><div class="card-title"><span>Bot</span><strong style="color:#b4e87e;">${botAvg}${botAvg === "—" ? "" : "%"} / ${AppState.bot.targetAccuracy}%</strong></div></div>` : "";
+    ? `<div class="card bot-live-stats"><div class="card-title"><span>${escapeLobbyText(StockfishWasm.engineLabel())}</span><strong style="color:#b4e87e;">Both sides</strong></div><small style="color:var(--text-muted);">One local engine process alternates legal moves for White and Black.</small></div>`
+    : botMode ? `<div class="card bot-live-stats"><div class="card-title"><span>Bot · ${escapeLobbyText(StockfishWasm.engineLabel())}</span><strong style="color:#b4e87e;">${botAvg}${botAvg === "—" ? "" : "%"} / ${AppState.bot.targetAccuracy}%</strong></div></div>` : "";
   const lastReview = botMode && AppState.bot.lastHumanReview ? AppState.bot.lastHumanReview : null;
   const liveReviewCard = lastReview ? `<div class="card" style="border-color:rgba(78,161,243,.35);"><div class="card-title"><span>${lastReview.pending ? "Analyzing move…" : lastReview.error ? "Move analysis unavailable" : `Move: ${lastReview.moveSan}`}</span>${lastReview.accuracy != null ? `<span class="eco-badge">${lastReview.accuracy.toFixed(1)}%</span>` : ""}</div>${lastReview.bestSan ? `<div style="font-size:12px;color:var(--text-secondary);">Stockfish best: <strong style="color:#b4e87e;">${lastReview.bestSan}</strong></div><button class="btn-secondary" id="btnFreePlayShowBest" data-from="${lastReview.bestFrom}" data-to="${lastReview.bestTo}" style="margin-top:8px;width:100%;">Show best move</button>` : ""}</div>` : "";
   const gameReview = AppState.review;
@@ -5532,7 +5715,11 @@ function renderFreePlayPanelHtml() {
 
 function formatReviewEval(scoreCp) {
   if (!Number.isFinite(scoreCp)) return "—";
-  if (Math.abs(scoreCp) > 90000) return scoreCp > 0 ? "Mate for White" : "Mate for Black";
+  if (Math.abs(scoreCp) > 90000) {
+    const mateIn = Math.round((100000 - Math.abs(scoreCp)) / 100);
+    const side = scoreCp > 0 ? "White" : "Black";
+    return mateIn >= 1 ? `Mate in ${mateIn} for ${side}` : `Mate for ${side}`;
+  }
   const pawns = scoreCp / 100;
   return `${pawns >= 0 ? "+" : ""}${pawns.toFixed(2)}`;
 }
@@ -6177,7 +6364,7 @@ function renderStrategyTabHtml() {
   const nps = evalRes?.nps ? evalRes.nps.toLocaleString() : "—";
   return `
     <div class="card" style="border-color:rgba(129,182,76,.4);">
-      <div class="card-title"><span>Stockfish Analysis</span><span class="eco-badge">19 Lite WASM · Local</span></div>
+      <div class="card-title"><span>Stockfish Analysis</span><span class="eco-badge">${escapeLobbyText(StockfishWasm.engineLabel())} · Local</span></div>
       <div class="analysis-summary"><strong style="font-size:23px;color:#b4e87e;">${escapeLobbyText(evalLabel)}</strong><span>${evalRes ? `Depth ${evalRes.depth}` : AppState.analysis.active && AppState.analysis.status === "running" ? "Engine running" : "Current position"}</span></div>
       <div class="analysis-controls" style="margin-top:11px;">
         <label>Depth<select id="analysisDepth"><option value="8" ${AppState.analysis.depth===8?"selected":""}>8</option><option value="12" ${AppState.analysis.depth===12?"selected":""}>12</option><option value="14" ${AppState.analysis.depth===14?"selected":""}>14</option><option value="18" ${AppState.analysis.depth===18?"selected":""}>18</option><option value="22" ${AppState.analysis.depth===22?"selected":""}>22</option></select></label>
@@ -7086,7 +7273,7 @@ function bindLobbyActions() {
   };
   const twoPlayers = document.getElementById("btnNewGameTwoPlayers");
   if (twoPlayers) twoPlayers.onclick = () => {
-    AppState.bot = { enabled:false, humanSide:"w", targetAccuracy:80, accuracyValues:[], lastMoveAccuracy:null, lastHumanReview:null, thinking:false, timer:null };
+    AppState.bot = { enabled:false, humanSide:"w", targetAccuracy:95, accuracyValues:[], lastMoveAccuracy:null, lastHumanReview:null, thinking:false, timer:null };
     AppState.freeReplay = { active:false, originalGame:null };
     closeNewGameScreen();
     enterWorkspaceFromLobby("play");
@@ -7126,7 +7313,7 @@ function bindLobbyActions() {
     startBot.textContent = "Loading…";
     try {
       await StockfishWasm.ensureReady();
-      const targetAccuracy = Math.max(30, Math.min(100, Number(document.getElementById("botStrengthRange")?.value || 80)));
+      const targetAccuracy = Math.max(30, Math.min(100, Number(document.getElementById("botStrengthRange")?.value || 95)));
       const humanSide = document.getElementById("botHumanSide")?.value || "w";
       AppState.bot = { enabled:true, humanSide, targetAccuracy, accuracyValues:[], lastMoveAccuracy:null, lastHumanReview:null, thinking:false, timer:null };
       AppState.review = { moves:[], status:"idle", progress:0, result:null, selectedPly:null, error:"" };
@@ -7363,6 +7550,7 @@ function installResponsiveViewportHandling() {
 function initApp() {
   installResponsiveViewportHandling();
   installPanelTouchGuard();
+  showBuildStamp();
   loadSavedState();
   applyPreferences();
   if (AppState.lichessRows.length) {

@@ -53,6 +53,9 @@ jobs:
       - name: Test Stockfish UCI handshake and search
         run: npm run test:engine
 
+      - name: Test bot strength and draw avoidance logic
+        run: npm run test:engine-logic
+
       - name: Install Chromium for responsive regression tests
         run: npx playwright install --with-deps chromium
         env:
@@ -75,6 +78,9 @@ jobs:
 
       - name: Test bot move choice (no draw by repetition or 50-move)
         run: npm run test:bot-selection
+
+      - name: Test engine request queue (stale analysis, timeouts, mate labels)
+        run: npm run test:engine-queue
 
       - name: Build static web assets
         run: npm run build

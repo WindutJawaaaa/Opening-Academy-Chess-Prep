@@ -70,3 +70,19 @@ check. The timer is cleared when the search ends and by `invalidateBotTurn()`.
   against a shuffling king. Before the fix 2 of 3 such games ended as a draw; after it 8 of 8 (and the 3 in the test) end in mate.
 
 All results above come from headless Chromium simulation, not a physical Android device.
+
+### Engine queue (slow bot / odd analysis)
+- Cause 1: every request ran strictly after the previous one. A deep analysis of a position the player had already left
+  (depth 14+ with 3 lines) kept running, so the bot reply and the analysis of the new position waited behind it
+  (15 s in the test with a depth-26 analysis; slower on a phone). Fix: analyses are `interruptible`; any newer request sends
+  `stop` to the stale one (it returns at once and is rejected as `superseded`, which the UI does not show as an error), and
+  older queued analyses are dropped unrun.
+- Cause 2: after a search timeout the code only sent `stop` and forgot the search, but the engine still answers every `go` with a
+  `bestmove`. That late bestmove was taken as the answer of the NEXT search (empty or wrong result, "returned a move that the board
+  rules rejected"). Fix: the stopped search is drained (its bestmove is consumed, or the worker is replaced after 3 s) before the
+  next search starts.
+- Cause 3: lower/upper-bound info lines (unfinished iterations) could replace an exact score. They are now ignored when an exact
+  line exists.
+- Bot strength: targets >= 95% search to depth 12 (8 lines), >= 85% to depth 10, otherwise depth 8 as before.
+- Mate scores now show the distance ("#3", "Mate in 3 for White") instead of only "#W".
+- Tests: `test:engine-queue` (14 checks; 6 of 10 fail on the previous build).

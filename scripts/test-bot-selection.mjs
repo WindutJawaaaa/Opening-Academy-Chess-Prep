@@ -118,6 +118,13 @@ try {
     out.Gfresh = StockfishWasm.selectStrongMove({ candidates: [cand('e2', 'e4', 30, 1), cand('d2', 'd4', 20, 2)], game: g4, fen: g4.fen() }).uci;
     // H. No game supplied (old callers): still works.
     out.H = StockfishWasm.selectBotMove({ candidates: candsF, game: null, fen: g4.fen(), targetForThisMove: 100 }).move.uci;
+
+    // I. Reject a PV that returns to the same position even before it reaches a formal draw.
+    const g5 = new ChessGame();
+    const loopPv = { ...cand('g1', 'f3', 0, 1), pv: ['g1f3', 'g8f6', 'f3g1', 'f6g8'] };
+    const quiet = { ...cand('e2', 'e4', -5, 2), pv: ['e2e4', 'e7e5', 'g1f3'] };
+    const loopPick = StockfishWasm.selectBotMove({ candidates: [loopPv, quiet], game: g5, fen: g5.fen(), targetForThisMove: 100 });
+    out.I = { move: loopPick.move.uci, pvRepeat: loopPick.look.pvRepeat };
     return out;
   });
   check(unit.A.oldRepeats > 250, `old rule walks into the threefold draw (${unit.A.oldRepeats}/300 times) - the reported bug`);
@@ -132,6 +139,7 @@ try {
   check(unit.G !== 'f6g8', `computer-vs-computer avoids the draw move (${unit.G})`);
   check(unit.Gfresh === 'e2e4', `computer-vs-computer keeps the best move when nothing repeats (${unit.Gfresh})`);
   check(['e2e4', 'd2d4'].includes(unit.H), `works when no game object is passed (${unit.H})`);
+  check(unit.I.move === 'e2e4', `bot avoids a predicted PV cycle when an equal non-looping move exists (${JSON.stringify(unit.I)})`);
   console.log('  scripted candidate scenarios: checked');
 
   // ---- 2. Real Stockfish: queen + king vs a lone king that just walks back and forth. -----------
