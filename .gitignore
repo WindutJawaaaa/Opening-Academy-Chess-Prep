@@ -3,3 +3,9 @@ node_modules/
 /android/
 .DS_Store
 *.log
+
+# Local archives and generated Android packages
+*.zip
+*.part-*
+*.apk
+*.aab

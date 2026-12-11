@@ -50,7 +50,7 @@ The workflow installs Node.js 24, Java 21, and Android SDK API 36; installs the 
 
 ## Build locally with Android Studio
 
-Requirements: Node.js 24+, Android Studio, and Android SDK Platform 36. Java is managed by Android Studio; a compatible JDK is required by the Android Gradle build.
+Requirements: Node.js 24+, Android Studio, JDK 21, and Android SDK Platform 36. Use JDK 21 for the Android Gradle build, matching the GitHub Actions workflow.
 
 ```bash
 npm ci
@@ -86,7 +86,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 ## Testing note
 
-For this engine update, `npm run verify`, `npm run test:engine`, `npm run test:engine-logic` (11 move-selection checks), the static web build, and inline JavaScript syntax passed. The Android APK was not rebuilt or installed as part of this update. The GitHub Actions workflow can be used to generate a fresh debug APK; physical-device performance and the first Full-engine initialization still need to be checked on the target phone.
+The complete configured suite passed during this maintenance: `npm run verify`, `npm run test:engine`, `npm run test:engine-logic`, `npm run test:responsive`, `npm run test:scroll`, `npm run test:scroll-behavior`, `npm run test:board-input`, `npm run test:bot-selection`, and `npm run test:engine-queue`. `npm run build`, `npm run android:add`, and `npm run android:sync` also passed. The local APK build could not run on the available host because it has Java 25 and no Android SDK configured; the repository's GitHub Actions Android build passed for the preceding `main` commit using JDK 21 and Android SDK 36. These browser tests do not replace physical-device checks of Android System WebView behavior and first-time Full-engine initialization.
 
 ## Stockfish license
 
