@@ -75,18 +75,44 @@ const quietPv = candidate('e2', 'e4', -5, 2, ['e2e4', 'e7e5', 'g1f3']);
 const pvPick = StockfishWasm.selectBotMove({ candidates: [loopingPv, quietPv], game: startGame, fen: startGame.fen(), targetForThisMove: 100 });
 check(pvPick.move.uci === 'e2e4', 'avoids a predicted PV loop when an equally strong non-looping move exists');
 
-// G. Computer-vs-computer mode applies the same draw avoidance.
+// G. Every strength level prioritizes a real checkmate over a weaker candidate.
+const mateFen = '7k/8/5KQ1/8/8/8/8/8 w - - 0 1';
+const mateGame = new ChessGame(mateFen);
+const mateCandidate = candidate('g6', 'g7', 99900, 2, ['g6g7']);
+const alternative = candidate('g6', 'f5', 500, 1, ['g6f5']);
+const mateAfterMove = new ChessGame(mateFen);
+check(Boolean(mateAfterMove.move({ from: 'g6', to: 'g7' })) && mateAfterMove.inCheckmate(), 'checkmate fixture is a legal immediate win');
+for (const strength of [20, 40, 60, 80, 86, 100]) {
+  const picked = StockfishWasm.selectBotMove({
+    candidates: [alternative, mateCandidate], game: mateGame, fen: mateFen, strength, random: () => 0.999
+  });
+  check(picked.move.uci === 'g6g7', `${strength}% bot chooses the available checkmate`);
+}
+
+// H. Lower strengths allow a bounded weaker move; 100% keeps the engine's best move.
+const skillCandidates = [
+  candidate('e2', 'e4', 100, 1), candidate('d2', 'd4', 60, 2),
+  candidate('g1', 'f3', 0, 3), candidate('c2', 'c4', -50, 4),
+];
+const lowSkill = StockfishWasm.selectBotMove({
+  candidates: skillCandidates, game: startGame, fen: startGame.fen(), strength: 20, random: () => 0.999
+});
+const fullSkill = StockfishWasm.selectBotMove({
+  candidates: skillCandidates, game: startGame, fen: startGame.fen(), strength: 100, random: () => 0.999
+});
+check(lowSkill.move.uci === 'c2c4' && fullSkill.move.uci === 'e2e4', 'rating changes move selection within a bounded centipawn-loss range');
+
+// I. Computer-vs-computer mode applies the same draw avoidance.
 check(StockfishWasm.selectStrongMove({ candidates: repeatCandidates, game: repeated, fen: repeatedFen }).uci !== 'f6g8', 'computer-vs-computer avoids the repetition move');
 
-// H. Legacy callers without a game object still work.
+// J. Legacy callers without a game object still work.
 const normalCandidates = [candidate('e2', 'e4', 30, 1), candidate('d2', 'd4', 25, 2), candidate('g1', 'f3', -40, 3)];
 check(['e2e4', 'd2d4'].includes(StockfishWasm.selectBotMove({ candidates: normalCandidates, game: null, fen: startGame.fen(), targetForThisMove: 100 }).move.uci), 'works when no game-history object is supplied');
 
-// I. Stronger targets search deeper, with explicit per-move time budgets.
-const low = StockfishWasm.botSearchParams(60);
-const medium = StockfishWasm.botSearchParams(88);
-const high = StockfishWasm.botSearchParams(100);
-check(low.depth === 10 && medium.depth === 14 && high.depth === 18, 'higher bot targets request deeper searches');
-check(low.timeMs === 750 && medium.timeMs === 1300 && high.timeMs === 2200, 'all bot strength tiers have bounded thinking times');
+// K. Strength tiers increase search effort, with 100% using the maximum bounded search.
+const tiers = [20, 40, 60, 80, 86, 100].map(StockfishWasm.botSearchParams);
+check(tiers.every((tier, i) => i === 0 || tier.depth > tiers[i - 1].depth), 'every stronger rating searches deeper');
+check(tiers.every((tier, i) => i === 0 || tier.timeMs > tiers[i - 1].timeMs), 'every stronger rating receives more thinking time');
+check(tiers[5].depth === 40 && tiers[5].multipv === 1 && tiers[5].timeMs >= 4000 && tiers[5].timeMs <= 15000, '100% uses maximum-depth single-line search within device limits');
 
 console.log(`\nAll ${checks} engine logic checks passed.`);

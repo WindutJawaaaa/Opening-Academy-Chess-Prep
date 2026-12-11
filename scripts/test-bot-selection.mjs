@@ -109,7 +109,7 @@ try {
     const picks = {};
     for (let i = 0; i < 200; i += 1) { const u = StockfishWasm.selectBotMove({ candidates: candsF, game: g4, fen: g4.fen(), targetForThisMove: 100 }).move.uci; picks[u] = (picks[u] || 0) + 1; }
     out.F = picks;
-    const lowPick = StockfishWasm.selectBotMove({ candidates: candsF, game: g4, fen: g4.fen(), targetForThisMove: 55 }).move.uci;
+    const lowPick = StockfishWasm.selectBotMove({ candidates: candsF, game: g4, fen: g4.fen(), strength: 55, random: () => 0.999 }).move.uci;
     out.Flow = lowPick;
 
     // G. Computer vs computer: best move unless it is a draw and an equal move exists.
@@ -135,7 +135,7 @@ try {
   check(unit.D.dOld > 250 && unit.D.dRepeat === 0, `2nd repetition avoided for an equal move (old ${unit.D.dOld}/300, new ${unit.D.dRepeat}/300)`);
   check(unit.E.eOldDraw > 150 && unit.E.eDraw === 0, `50-move draw avoided with a pawn move (old ${unit.E.eOldDraw}/200, new ${unit.E.eDraw}/200)`);
   check((unit.F.e2e4 || 0) + (unit.F.d2d4 || 0) === 200, `target 100 still picks the best moves (${JSON.stringify(unit.F)})`);
-  check(unit.Flow === 'g1f3' || unit.Flow === 'a2a4' || unit.Flow === 'd2d4', `lower accuracy target still picks a weaker move (${unit.Flow})`);
+  check(unit.Flow === 'g1f3', `lower strength selects a weaker move within its allowed range (${unit.Flow})`);
   check(unit.G !== 'f6g8', `computer-vs-computer avoids the draw move (${unit.G})`);
   check(unit.Gfresh === 'e2e4', `computer-vs-computer keeps the best move when nothing repeats (${unit.Gfresh})`);
   check(['e2e4', 'd2d4'].includes(unit.H), `works when no game object is passed (${unit.H})`);
@@ -146,16 +146,16 @@ try {
   // The reported bug: the bot king kept making the same move and the game ended as a draw.
   const real = await page.evaluate(async () => {
     const games = [];
-    for (let round = 0; round < 3; round += 1) {
+    for (const strength of [20, 40, 60, 80, 86, 100]) {
     enterWorkspaceFromLobby('play');
     AppState.mode = 'bot';
-    AppState.bot = { ...AppState.bot, enabled: true, humanSide: 'b', targetAccuracy: 80, accuracyValues: [], thinking: false, timer: null, watchdog: null };
+    AppState.bot = { ...AppState.bot, enabled: true, humanSide: 'b', targetAccuracy: strength, accuracyValues: [], thinking: false, timer: null, watchdog: null };
     const g = AppState.game;
     g.load('8/8/8/4k3/8/8/Q7/4K3 w - - 0 1');
     const log = [];
     let kingMoves = 0, queenMoves = 0;
     while (g.history.length < 120 && !g.inDraw() && !g.inCheckmate()) {
-      const choice = await StockfishWasm.chooseMove(g.fen(), 80, AppState.bot.accuracyValues, g);
+      const choice = await StockfishWasm.chooseMove(g.fen(), strength, AppState.bot.accuracyValues, g);
       if (!choice) break;
       AppState.bot.accuracyValues.push(choice.estimatedAccuracy);
       const played = g.move({ from: choice.from, to: choice.to, promotion: choice.promotion || undefined });
@@ -168,15 +168,15 @@ try {
       // the lone king always takes its first legal move, so it shuffles
       if (!g.move({ from: ChessGame.sqToAlgebraic(legal[0].from), to: ChessGame.sqToAlgebraic(legal[0].to) })) break;
     }
-    games.push({ plies: g.history.length, mate: g.inCheckmate(), draw: g.inDraw(), threefold: g.inThreefoldRepetition(), fifty: g.halfMoves >= 100, log: log.slice(0, 12) });
+    games.push({ strength, plies: g.history.length, mate: g.inCheckmate(), draw: g.inDraw(), threefold: g.inThreefoldRepetition(), fifty: g.halfMoves >= 100, log: log.slice(0, 12) });
     }
     return games;
   });
   real.forEach((game, i) => {
-    check(!game.draw, `real Stockfish, K+Q vs K game ${i + 1}: no draw (${game.plies} plies, threefold ${game.threefold}, 50-move ${game.fifty})`);
-    check(game.mate, `real Stockfish, K+Q vs K game ${i + 1}: bot checkmates (${game.plies} plies)`);
+    check(!game.draw, `real Stockfish ${game.strength}%, K+Q vs K game: no draw (${game.plies} plies, threefold ${game.threefold}, 50-move ${game.fifty})`);
+    check(game.mate, `real Stockfish ${game.strength}%, K+Q vs K game: bot checkmates (${game.plies} plies)`);
   });
-  console.log(`  real games K+Q vs K: ${real.map((game) => `${game.plies} plies mate=${game.mate}`).join(', ')}`);
+  console.log(`  real games K+Q vs K: ${real.map((game) => `${game.strength}% ${game.plies} plies mate=${game.mate}`).join(', ')}`);
 
   // ---- 3. The bot loop passes the live game to the engine -------------------------------------
   const wired = await page.evaluate(async () => {

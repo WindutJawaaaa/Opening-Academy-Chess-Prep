@@ -153,11 +153,12 @@ try {
   await section(async () => {
     const { context, page } = await open(false);
     const r = await page.evaluate(() => ({
-      low: StockfishWasm.botSearchParams(60), mid: StockfishWasm.botSearchParams(88), top: StockfishWasm.botSearchParams(100),
+      low: StockfishWasm.botSearchParams(20), medium: StockfishWasm.botSearchParams(60),
+      advanced: StockfishWasm.botSearchParams(86), top: StockfishWasm.botSearchParams(100),
       m3: formatReviewEval(100000 - 3 * 100), mb: formatReviewEval(-(100000 - 2 * 100)), cp: formatReviewEval(135)
     }));
-    check(r.low.depth === 10 && r.mid.depth === 14 && r.top.depth === 18, `a stronger bot target searches deeper (${JSON.stringify([r.low, r.mid, r.top])})`);
-    check(r.low.timeMs === 750 && r.mid.timeMs === 1300 && r.top.timeMs === 2200, `bot search has bounded time budgets (${JSON.stringify([r.low.timeMs, r.mid.timeMs, r.top.timeMs])})`);
+    check(r.low.depth < r.medium.depth && r.medium.depth < r.advanced.depth && r.advanced.depth < r.top.depth, `a stronger bot target searches deeper (${JSON.stringify([r.low, r.medium, r.advanced, r.top])})`);
+    check(r.low.timeMs < r.medium.timeMs && r.medium.timeMs < r.advanced.timeMs && r.advanced.timeMs < r.top.timeMs && r.top.timeMs <= 15000, `bot search has progressively stronger bounded time budgets (${JSON.stringify([r.low.timeMs, r.medium.timeMs, r.advanced.timeMs, r.top.timeMs])})`);
     check(r.m3 === 'Mate in 3 for White' && r.mb === 'Mate in 2 for Black' && r.cp === '+1.35', `mate scores show the distance (${r.m3} / ${r.mb} / ${r.cp})`);
     await context.close();
   });

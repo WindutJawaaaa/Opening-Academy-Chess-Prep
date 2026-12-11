@@ -2335,9 +2335,9 @@ html body textarea {
           <option value="w" selected>White</option>
           <option value="b">Black</option>
         </select>
-        <div class="bot-strength-heading"><label class="bot-setting-label" for="botStrengthRange">Bot move quality</label><strong id="botStrengthValue">95%</strong></div>
-        <input id="botStrengthRange" class="bot-strength-range" type="range" min="30" max="100" value="95" step="1" />
-        <div class="bot-strength-scale"><span>30%</span><span>100%</span></div>
+        <div class="bot-strength-heading"><label class="bot-setting-label" for="botStrengthRange">Bot strength</label><strong id="botStrengthValue">95%</strong></div>
+        <input id="botStrengthRange" class="bot-strength-range" type="range" min="20" max="100" value="95" step="1" />
+        <div class="bot-strength-scale"><span>20%</span><span>100%</span></div>
         <button class="new-game-start bot-start-button" id="btnStartBotGame">Start Game</button>
       </section>
     </div>
@@ -3698,7 +3698,7 @@ const StockfishWasm = (() => {
   // stack, repetition counts) is never touched. `repeats` is how many times the resulting position
   // has then occurred (3 = threefold repetition = draw).
   function assessCandidate(game, move) {
-    if (!game) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
+    if (!game) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false, mateNow: false };
     try {
       const probe = new ChessGame(game.fen());
       probe.posCounts = { ...game.posCounts };
@@ -3719,7 +3719,7 @@ const StockfishWasm = (() => {
           break;
         }
       }
-      if (!first) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
+      if (!first) return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false, mateNow: false };
       const firstProbe = new ChessGame(game.fen());
       firstProbe.posCounts = { ...game.posCounts };
       firstProbe.move({ from: move.from, to: move.to, promotion: move.promotion || undefined });
@@ -3729,31 +3729,33 @@ const StockfishWasm = (() => {
         drawNow: !firstProbe.inCheckmate() && firstProbe.inDraw(),
         resetsClock: firstProbe.halfMoves === 0,
         pvDraw,
-        pvRepeat
+        pvRepeat,
+        mateNow: firstProbe.inCheckmate()
       };
     } catch (error) {
       console.warn("Could not look ahead for repetition:", error);
-      return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false };
+      return { repeats: 1, drawNow: false, resetsClock: false, pvDraw: false, pvRepeat: false, mateNow: false };
     }
   }
 
   // A draw is an acceptable result for the side that is clearly worse; otherwise the bot
   // actively avoids immediate draws, repeated positions and PVs that cycle into a draw.
   const LOSING_CP = -180;
-  const MIN_ACCURACY_TO_AVOID_DRAW = 25;
   const MAX_CP_LOSS_TO_AVOID_LOOP = 250;
 
-  function selectBotMove({ candidates, game, fen, targetForThisMove: wantedAccuracy, random = Math.random }) {
+  function selectBotMove({ candidates, game, fen, strength: requestedStrength, targetForThisMove, random = Math.random }) {
     if (!candidates.length) return null;
     const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
     const sign = mover === "w" ? 1 : -1;
     const bestCpWhite = candidates[0].scoreCp;
     const bestCpMover = bestCpWhite * sign;
     const moverIsLosing = bestCpMover <= LOSING_CP;
-    const moverIsWinning = bestCpMover >= 100;
+    const moverIsWinning = bestCpMover >= 300;
+    const minimumWinningCp = Math.min(300, bestCpMover - 100);
     const clock = game ? game.halfMoves : 0;
-    let targetForThisMove = Number.isFinite(wantedAccuracy) ? wantedAccuracy : 95;
-    if (moverIsWinning && (targetForThisMove >= 90 || clock >= 30)) targetForThisMove = 100;
+    const rawStrength = requestedStrength ?? targetForThisMove;
+    const strength = Math.max(20, Math.min(100, Number.isFinite(Number(rawStrength)) ? Number(rawStrength) : 95));
+    const maxCpLoss = Math.round((100 - strength) * 2);
 
     const ranked = candidates.map((move, rank) => {
       const estimatedAccuracy = TacticalEvaluator.estimateMoveAccuracy(bestCpWhite, move.scoreCp, mover);
@@ -3768,25 +3770,45 @@ const StockfishWasm = (() => {
       }
       return {
         move, estimatedAccuracy, look, cpLoss,
-        distance: Math.abs(estimatedAccuracy - targetForThisMove) + penalty + rank * 0.65 + random() * 0.12
+        distance: penalty + rank * 0.65
       };
     });
 
+    const mateNow = ranked.filter(item => item.look.mateNow);
+    if (mateNow.length) {
+      mateNow.sort((a, b) => b.move.scoreCp * sign - a.move.scoreCp * sign);
+      return mateNow[0];
+    }
+
+    const forcedMate = ranked.filter(item => item.move.scoreCp * sign >= 90000);
+    if (forcedMate.length) {
+      forcedMate.sort((a, b) => b.move.scoreCp * sign - a.move.scoreCp * sign);
+      return forcedMate[0];
+    }
+
     let pool = ranked;
     if (!moverIsLosing) {
+      const withinStrength = ranked.filter(item =>
+        item.cpLoss <= maxCpLoss && (!moverIsWinning || item.move.scoreCp * sign >= minimumWinningCp)
+      );
+      if (withinStrength.length) pool = withinStrength;
       const safe = ranked.filter(item =>
         !item.look.drawNow && item.look.repeats < 2 && !item.look.pvDraw && !item.look.pvRepeat &&
-        item.cpLoss <= MAX_CP_LOSS_TO_AVOID_LOOP &&
-        item.estimatedAccuracy >= MIN_ACCURACY_TO_AVOID_DRAW
+        item.cpLoss <= Math.min(maxCpLoss, MAX_CP_LOSS_TO_AVOID_LOOP) &&
+        (!moverIsWinning || item.move.scoreCp * sign >= minimumWinningCp)
       );
       if (safe.length) pool = safe;
       else {
         const noPredictedDrawOrLoop = ranked.filter(item =>
-          !item.look.drawNow && !item.look.pvDraw && !item.look.pvRepeat && item.cpLoss <= 350
+          !item.look.drawNow && !item.look.pvDraw && !item.look.pvRepeat &&
+          item.cpLoss <= Math.max(maxCpLoss, 350) && (!moverIsWinning || item.move.scoreCp * sign >= minimumWinningCp)
         );
         if (noPredictedDrawOrLoop.length) pool = noPredictedDrawOrLoop;
         else {
-          const noImmediateDraw = ranked.filter(item => !item.look.drawNow && item.cpLoss <= 350);
+          const noImmediateDraw = ranked.filter(item =>
+            !item.look.drawNow && item.cpLoss <= Math.max(maxCpLoss, 350) &&
+            (!moverIsWinning || item.move.scoreCp * sign >= minimumWinningCp)
+          );
           if (noImmediateDraw.length) pool = noImmediateDraw;
           else pool = ranked.filter(item => item.move === candidates[0]);
         }
@@ -3795,9 +3817,9 @@ const StockfishWasm = (() => {
         const resets = pool.filter(item => item.look.resetsClock && item.cpLoss <= 350);
         if (resets.length) pool = resets;
       }
-    }
-    pool = pool.slice().sort((a, b) => a.distance - b.distance);
-    return pool[0];
+    } else pool = ranked.filter(item => item.move === candidates[0]);
+    pool = pool.slice().sort((a, b) => a.cpLoss - b.cpLoss || a.distance - b.distance);
+    return pool[Math.min(pool.length - 1, Math.floor(Math.max(0, Math.min(0.999999, random())) * pool.length))];
   }
 
   function selectStrongMove({ candidates, game, fen }) {
@@ -3805,6 +3827,10 @@ const StockfishWasm = (() => {
     const mover = (fen || game?.fen() || "").split(/\s+/)[1] || "w";
     const sign = mover === "w" ? 1 : -1;
     const bestCp = candidates[0].scoreCp * sign;
+    const mateNow = candidates.find(move => assessCandidate(game, move).mateNow);
+    if (mateNow) return mateNow;
+    const forcedMate = candidates.filter(move => move.scoreCp * sign >= 90000).sort((a, b) => b.scoreCp * sign - a.scoreCp * sign)[0];
+    if (forcedMate) return forcedMate;
     if (bestCp <= LOSING_CP) return candidates[0];
     const near = candidates.filter(move => bestCp - move.scoreCp * sign <= 250);
     const looked = near.map((move, index) => ({ move, index, look: assessCandidate(game, move), loss: bestCp - move.scoreCp * sign }));
@@ -3816,31 +3842,34 @@ const StockfishWasm = (() => {
     return pool[0].move;
   }
 
-  // Time-boxed full-engine searches keep strong play responsive in Android WebView.
-  function botSearchParams(targetAccuracy) {
-    const target = Number.isFinite(Number(targetAccuracy)) ? Number(targetAccuracy) : 95;
-    if (target >= 97) return { depth: 18, multipv: 4, timeMs: 2200 };
-    if (target >= 90) return { depth: 16, multipv: 5, timeMs: 1700 };
-    if (target >= 80) return { depth: 14, multipv: 6, timeMs: 1300 };
-    if (target >= 65) return { depth: 12, multipv: 8, timeMs: 950 };
-    return { depth: 10, multipv: 10, timeMs: 750 };
+  function maximumBotSearchTime() {
+    const cores = Math.max(1, Number(globalThis.navigator?.hardwareConcurrency) || 2);
+    const memory = Math.max(1, Number(globalThis.navigator?.deviceMemory) || 2);
+    return Math.min(15000, Math.max(4000, 4000 + Math.min(6, cores - 2) * 800 + Math.min(8, memory - 2) * 500));
   }
 
-  async function chooseMove(fen, targetAccuracy = 95, previousAccuracies = [], game = null) {
-    const params = botSearchParams(targetAccuracy);
+  // Rating limits are about search effort and tolerated centipawn loss, never accuracy or win chance.
+  function botSearchParams(targetStrength) {
+    const target = Math.max(20, Math.min(100, Number.isFinite(Number(targetStrength)) ? Number(targetStrength) : 95));
+    if (target >= 100) return { depth: 40, multipv: 1, timeMs: maximumBotSearchTime() };
+    if (target >= 86) return { depth: 18, multipv: 4, timeMs: 2200 };
+    if (target >= 80) return { depth: 16, multipv: 4, timeMs: 1700 };
+    if (target >= 60) return { depth: 14, multipv: 6, timeMs: 1200 };
+    if (target >= 40) return { depth: 12, multipv: 8, timeMs: 850 };
+    return { depth: 10, multipv: 10, timeMs: 600 };
+  }
+
+  async function chooseMove(fen, targetStrength = 95, previousAccuracies = [], game = null) {
+    const params = botSearchParams(targetStrength);
     const result = await analyze(fen, params.depth, params.multipv, { timeMs: params.timeMs });
     const candidates = result.allCandidates;
     if (!candidates.length) return null;
-    const target = Math.max(30, Math.min(100, Number.isFinite(Number(targetAccuracy)) ? Number(targetAccuracy) : 95));
-    const avg = previousAccuracies.length
-      ? previousAccuracies.reduce((sum, value) => sum + Number(value || 0), 0) / previousAccuracies.length
-      : target;
-    const targetForThisMove = Math.max(0, Math.min(100, target + (target - avg) * 0.6));
-    const picked = selectBotMove({ candidates, game, fen, targetForThisMove });
+    const strength = Math.max(20, Math.min(100, Number.isFinite(Number(targetStrength)) ? Number(targetStrength) : 95));
+    const picked = selectBotMove({ candidates, game, fen, strength });
     return {
       ...picked.move,
       estimatedAccuracy: picked.estimatedAccuracy,
-      targetForThisMove,
+      targetForThisMove: strength,
       searchDepth: result.depth,
       candidates: candidates.slice(0, 5)
     };
@@ -3848,7 +3877,7 @@ const StockfishWasm = (() => {
 
   async function chooseStrongMove(fen, depth = 12, game = null) {
     const params = botSearchParams(100);
-    const result = await analyze(fen, Math.max(14, Number(depth) || params.depth), 4, { timeMs: Math.max(params.timeMs, 1500) });
+    const result = await analyze(fen, Math.max(params.depth, Number(depth) || params.depth), params.multipv, { timeMs: params.timeMs });
     const move = selectStrongMove({ candidates: result.allCandidates, game, fen });
     return move ? { ...move, estimatedAccuracy: 100 } : null;
   }
@@ -7313,7 +7342,7 @@ function bindLobbyActions() {
     startBot.textContent = "Loading…";
     try {
       await StockfishWasm.ensureReady();
-      const targetAccuracy = Math.max(30, Math.min(100, Number(document.getElementById("botStrengthRange")?.value || 95)));
+      const targetAccuracy = Math.max(20, Math.min(100, Number(document.getElementById("botStrengthRange")?.value || 95)));
       const humanSide = document.getElementById("botHumanSide")?.value || "w";
       AppState.bot = { enabled:true, humanSide, targetAccuracy, accuracyValues:[], lastMoveAccuracy:null, lastHumanReview:null, thinking:false, timer:null };
       AppState.review = { moves:[], status:"idle", progress:0, result:null, selectedPly:null, error:"" };
